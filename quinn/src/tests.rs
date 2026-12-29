@@ -1252,6 +1252,49 @@ async fn rebind_recv() {
 }
 
 #[tokio::test]
+async fn rebind_resets_path() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let client = factory.endpoint();
+
+    timeout(Duration::from_secs(10), async {
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let accepting = async { server.accept().await.unwrap().await.unwrap() };
+        let (client_conn, server_conn) = join!(connecting, accepting);
+        let client_conn = client_conn.unwrap();
+
+        // Grow the congestion window
+        const SIZE: usize = 1024 * 1024;
+        let initial_window = client_conn.stats().path.cwnd;
+        let send = async {
+            let mut stream = client_conn.open_uni().await.unwrap();
+            stream.write_all(&[42; SIZE]).await.unwrap();
+            stream.finish().unwrap();
+            stream.stopped().await.unwrap();
+        };
+        let recv = async {
+            let mut stream = server_conn.accept_uni().await.unwrap();
+            stream.read_to_end(SIZE).await.unwrap();
+        };
+        join!(send, recv);
+        let grown_window = client_conn.stats().path.cwnd;
+        assert!(grown_window > 4 * initial_window);
+
+        client
+            .rebind(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+            .unwrap();
+        while client_conn.stats().path.cwnd > grown_window / 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("rebinding should reset the congestion window");
+}
+
+#[tokio::test]
 async fn close_refuses_queued_incoming() {
     let _guard = subscribe();
     let factory = EndpointFactory::new();
